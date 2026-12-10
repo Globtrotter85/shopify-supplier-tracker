@@ -6,28 +6,49 @@ import type {
   SupplierOrderDTO,
 } from '../../shared/types.js';
 
-function getShopQuery(): string {
+function getCurrentShop(): string | null {
   const params = new URLSearchParams(window.location.search);
-  const shop = params.get('shop');
+  const fromUrl = params.get('shop');
+  if (fromUrl) {
+    try {
+      sessionStorage.setItem('shopify_shop', fromUrl);
+    } catch {
+      // ignore storage restrictions in embedded iframes
+    }
+    return fromUrl;
+  }
+  try {
+    return sessionStorage.getItem('shopify_shop');
+  } catch {
+    return null;
+  }
+}
+
+function getShopQuery(): string {
+  const shop = getCurrentShop();
   return shop ? `shop=${encodeURIComponent(shop)}` : '';
 }
 
 function buildUrl(path: string, extraParams?: Record<string, string>): string {
-  const search = new URLSearchParams();
-  const params = new URLSearchParams(window.location.search);
-  const shop = params.get('shop');
-  if (shop) search.set('shop', shop);
+  const [basePath, existingQuery] = path.split('?');
+  const search = new URLSearchParams(existingQuery || '');
+  const shop = getCurrentShop();
+  if (shop && !search.has('shop')) search.set('shop', shop);
   if (extraParams) {
     for (const [k, v] of Object.entries(extraParams)) {
       if (v) search.set(k, v);
     }
   }
   const qs = search.toString();
-  return qs ? `${path}?${qs}` : path;
+  return qs ? `${basePath}?${qs}` : basePath;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(buildUrl(path), {
+async function request<T>(
+  path: string,
+  init?: RequestInit,
+  extraParams?: Record<string, string>
+): Promise<T> {
+  const res = await fetch(buildUrl(path, extraParams), {
     headers: {
       'Content-Type': 'application/json',
       ...(init?.headers || {}),
@@ -99,12 +120,16 @@ export const api = {
 
   searchProducts: (q = '') =>
     request<{ products: CatalogVariant[]; demoMode: boolean }>(
-      `/api/shopify/products${q ? `?q=${encodeURIComponent(q)}` : ''}`
+      '/api/shopify/products',
+      undefined,
+      q ? { q } : undefined
     ),
 
   searchCustomerOrders: (q = '') =>
     request<{ orders: CustomerOrderOption[]; demoMode: boolean }>(
-      `/api/shopify/orders${q ? `?q=${encodeURIComponent(q)}` : ''}`
+      '/api/shopify/orders',
+      undefined,
+      q ? { q } : undefined
     ),
 
   getSettings: () => request<AppSettingsDTO>('/api/settings'),
