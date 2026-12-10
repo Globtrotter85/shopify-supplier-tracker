@@ -1,0 +1,122 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Session {
+  id            String    @id
+  shop          String
+  state         String
+  isOnline      Boolean   @default(false)
+  scope         String?
+  expires       DateTime?
+  accessToken   String
+  userId        BigInt?
+  firstName     String?
+  lastName      String?
+  email         String?
+  accountOwner  Boolean   @default(false)
+  locale        String?
+  collaborator  Boolean?  @default(false)
+  emailVerified Boolean?  @default(false)
+}
+
+model AppSettings {
+  id                  String   @id @default(cuid())
+  shop                String   @unique
+  currency            String   @default("EUR")
+  defaultShippingMode String   @default("QUANTITY") // QUANTITY | VALUE
+  trackingProvider    String   @default("NONE")     // NONE | SEVENTEEN_TRACK | TRACKINGMORE
+  trackingApiKey      String?
+  autoSyncOnLoad      Boolean  @default(false)
+  updatedAt           DateTime @updatedAt
+}
+
+model SupplierOrder {
+  id                   String              @id @default(cuid())
+  shop                 String
+  orderNumber          String
+  supplierName         String
+  orderDate            DateTime            @default(now())
+  expectedDeliveryDate DateTime?
+  shippingCost         Float               @default(0)
+  isFreeShipping       Boolean             @default(false)
+  shippingAllocation   String              @default("QUANTITY") // QUANTITY | VALUE
+
+  // Suivi colis transporteur
+  carrierCode          String?
+  carrierName          String?
+  trackingNumber       String?
+  trackingStatus       String              @default("PENDING") // PENDING | INFO_RECEIVED | IN_TRANSIT | OUT_FOR_DELIVERY | DELIVERED | EXCEPTION
+  trackingLastEvent    String?
+  trackingLastLocation String?
+  trackingLastUpdate   DateTime?
+  trackingEventsJson   String?
+
+  // Cases à cocher financières
+  invoiceReceived      Boolean             @default(false)
+  invoicePaid          Boolean             @default(false)
+  invoiceNumber        String?
+
+  notes                String?
+  items                SupplierOrderItem[]
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
+
+  @@index([shop])
+  @@index([orderNumber])
+}
+
+model SupplierOrderItem {
+  id                  String                        @id @default(cuid())
+  supplierOrderId     String
+  supplierOrder       SupplierOrder                 @relation(fields: [supplierOrderId], references: [id], onDelete: Cascade)
+
+  // Catalogue Shopify
+  shopifyProductId    String?
+  shopifyVariantId    String?
+  productTitle        String
+  variantTitle        String?
+  sku                 String
+  productImageUrl     String?
+
+  // Quantités & Tarifs
+  quantity            Int                           @default(1)
+  unitPurchasePrice   Float
+  shopifySellingPrice Float?
+
+  // Affectations multiples aux commandes clients Shopify (1 produit peut être réparti sur plusieurs clients)
+  allocations         SupplierOrderItemAllocation[]
+
+  // Réception & Annulation par ligne produit
+  received            Boolean                       @default(false)
+  receivedQuantity    Int                           @default(0)
+  receivedAt          DateTime?
+  cancelled           Boolean                       @default(false)
+  cancellationReason  String?
+
+  createdAt           DateTime                      @default(now())
+  updatedAt           DateTime                      @updatedAt
+
+  @@index([supplierOrderId])
+}
+
+model SupplierOrderItemAllocation {
+  id               String            @id @default(cuid())
+  itemId           String
+  item             SupplierOrderItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  shopifyOrderId   String?
+  shopifyOrderName String            // ex: "#1042"
+  customerName     String?           // ex: "Camille Laurent"
+  quantity         Int               @default(1) // Nb d'unités de la ligne attribuées à cette commande client
+
+  createdAt        DateTime          @default(now())
+
+  @@index([itemId])
+  @@index([shopifyOrderName])
+}

@@ -1,0 +1,29 @@
+# Configuration Shopify CLI — remplacez client_id et application_url lors de la liaison avec Shopify Partners (`shopify app config link`)
+
+client_id = "YOUR_SHOPIFY_CLIENT_ID"
+name = "Suivi Commandes Fournisseurs"
+application_url = "https://example.com"
+embedded = true
+
+[build]
+automatically_update_urls_on_dev = true
+dev_store_url = "votre-boutique.myshopify.com"
+
+[access_scopes]
+# Lecture du catalogue produits (variantes, SKU, prix de vente) et des commandes clients
+scopes = "read_products,read_orders"
+
+[auth]
+redirect_urls = [
+  "https://example.com/api/auth/callback"
+]
+
+[webhooks]
+api_version = "2025-01"
+
+  [[webhooks.subscriptions]]
+  topics = [ "app/uninstalled" ]
+  uri = "/api/webhooks"
+
+[pos]
+embedded = false
