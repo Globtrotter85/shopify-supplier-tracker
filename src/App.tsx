@@ -101,18 +101,26 @@ export const App: React.FC = () => {
   const loadAll = useCallback(async () => {
     setLoading(true);
     try {
-      const [ordersRes, settingsRes, productsRes, customerOrdersRes] = await Promise.all([
+      const [ordersRes, settingsRes, productsRes, customerOrdersRes] = await Promise.allSettled([
         api.getOrders(),
         api.getSettings(),
         api.searchProducts(),
         api.searchCustomerOrders(),
       ]);
-      setOrders(ordersRes.orders);
-      setSettings(settingsRes);
-      setCatalog(productsRes.products);
-      setCustomerOrders(customerOrdersRes.orders);
-    } catch (err: any) {
-      showToast(err?.message || 'Erreur de chargement', true);
+
+      if (ordersRes.status === 'fulfilled') setOrders(ordersRes.value.orders);
+      if (settingsRes.status === 'fulfilled') setSettings(settingsRes.value);
+      if (productsRes.status === 'fulfilled') setCatalog(productsRes.value.products);
+      if (customerOrdersRes.status === 'fulfilled') {
+        setCustomerOrders(customerOrdersRes.value.orders);
+      }
+
+      const firstErr = [ordersRes, productsRes, customerOrdersRes].find(
+        (r): r is PromiseRejectedResult => r.status === 'rejected'
+      );
+      if (firstErr) {
+        showToast(firstErr.reason?.message || 'Erreur synchronisation Shopify', true);
+      }
     } finally {
       setLoading(false);
     }

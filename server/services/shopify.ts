@@ -1,9 +1,10 @@
 import '@shopify/shopify-api/adapters/node';
-import { shopifyApi, ApiVersion, Session as ShopifySession } from '@shopify/shopify-api';
+import { shopifyApi, ApiVersion } from '@shopify/shopify-api';
 import type { CatalogVariant, CustomerOrderOption } from '../../shared/types.js';
 import { prisma } from '../db.js';
 
 export const DEMO_SHOP = 'ma-boutique-demo.myshopify.com';
+const SHOPIFY_API_VERSION = '2026-01';
 
 export function isDemoMode(): boolean {
   const explicitlyDemo = process.env.DEMO_MODE === 'true';
@@ -26,11 +27,150 @@ export function getShopifyApi() {
     scopes: (process.env.SCOPES || 'read_products,read_orders').split(','),
     hostName,
     hostScheme: hostUrl.startsWith('https') ? 'https' : 'http',
-    apiVersion: ApiVersion.January25,
+    apiVersion: ApiVersion.October25,
     isEmbeddedApp: true,
   });
 
   return cachedShopify;
+}
+
+/**
+ * Cache mémoire des access tokens expirables (24h) obtenus via Client Credentials Grant
+ * (requis par Shopify à partir du 1er décembre 2026 pour toute nouvelle app custom).
+ */
+interface CachedToken {
+  accessToken: string;
+  scope: string;
+  expiresAtMs: number;
+}
+
+const tokenCache = new Map<string, CachedToken>();
+
+async function fetchClientCredentialsToken(shop: string): Promise<CachedToken> {
+  const clientId = process.env.SHOPIFY_API_KEY?.trim();
+  const clientSecret = process.env.SHOPIFY_API_SECRET?.trim();
+  if (!clientId || !clientSecret) {
+    throw new Error('SHOPIFY_API_KEY ou SHOPIFY_API_SECRET manquant');
+  }
+
+  const body = new URLSearchParams({
+    grant_type: 'client_credentials',
+    client_id: clientId,
+    client_secret: clientSecret,
+  });
+
+  const res = await fetch(`https://${shop}/admin/oauth/access_token`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: body.toString(),
+  });
+
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(
+      `Impossible d'obtenir un token Shopify (HTTP ${res.status}) pour ${shop}: ${text.slice(0, 220)}`
+    );
+  }
+
+  const data = (await res.json()) as {
+    access_token: string;
+    scope?: string;
+    expires_in?: number;
+  };
+
+  if (!data.access_token) {
+    throw new Error('Réponse Shopify sans access_token');
+  }
+
+  const expiresInSec = typeof data.expires_in === 'number' ? data.expires_in : 86000;
+  const cached: CachedToken = {
+    accessToken: data.access_token,
+    scope: data.scope || '',
+    // Renouvellement préventif 5 min avant expiration
+    expiresAtMs: Date.now() + Math.max(60, expiresInSec - 300) * 1000,
+  };
+
+  tokenCache.set(shop, cached);
+  return cached;
+}
+
+/**
+ * Retourne un access token Admin API valide et expirable (24h) pour la boutique.
+ * Utilise le Client Credentials Grant officiel Shopify 2026 (auto-renouvelé).
+ */
+export async function getValidAccessToken(shop: string): Promise<string> {
+  const cached = tokenCache.get(shop);
+  if (cached && cached.expiresAtMs > Date.now()) {
+    return cached.accessToken;
+  }
+
+  try {
+    const fresh = await fetchClientCredentialsToken(shop);
+    return fresh.accessToken;
+  } catch (clientCredErr: any) {
+    // Fallback éventuel vers une session stockée en base si elle existe et est valide
+    const row = await prisma.session.findFirst({
+      where: { shop },
+      orderBy: { expires: 'desc' },
+    });
+    if (row?.accessToken) {
+      return row.accessToken;
+    }
+    throw clientCredErr;
+  }
+}
+
+async function shopifyGraphql<T = any>(
+  shop: string,
+  query: string,
+  variables?: Record<string, unknown>,
+  allowRetryOn401 = true
+): Promise<T> {
+  const accessToken = await getValidAccessToken(shop);
+  const url = `https://${shop}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`;
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Shopify-Access-Token': accessToken,
+    },
+    body: JSON.stringify({ query, variables }),
+  });
+
+  if ((res.status === 401 || res.status === 403) && allowRetryOn401) {
+    // Purge le cache et retente une fois avec un token frais client_credentials
+    tokenCache.delete(shop);
+    const refreshed = await fetchClientCredentialsToken(shop);
+    const retryRes = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Shopify-Access-Token': refreshed.accessToken,
+      },
+      body: JSON.stringify({ query, variables }),
+    });
+    if (!retryRes.ok) {
+      const txt = await retryRes.text();
+      throw new Error(`Shopify GraphQL HTTP ${retryRes.status}: ${txt.slice(0, 220)}`);
+    }
+    const retryJson = (await retryRes.json()) as { data?: T; errors?: any[] };
+    if (retryJson.errors?.length) {
+      throw new Error(retryJson.errors.map((e) => e.message).join(' ; '));
+    }
+    return retryJson.data as T;
+  }
+
+  if (!res.ok) {
+    const txt = await res.text();
+    throw new Error(`Shopify GraphQL HTTP ${res.status}: ${txt.slice(0, 220)}`);
+  }
+
+  const json = (await res.json()) as { data?: T; errors?: any[] };
+  if (json.errors?.length) {
+    throw new Error(json.errors.map((e) => e.message).join(' ; '));
+  }
+  return json.data as T;
 }
 
 export const DEMO_CATALOG: CatalogVariant[] = [
@@ -75,16 +215,6 @@ export const DEMO_CATALOG: CatalogVariant[] = [
     imageUrl: null,
   },
   {
-    shopifyProductId: 'gid://shopify/Product/8901003',
-    shopifyVariantId: 'gid://shopify/ProductVariant/441005',
-    productTitle: 'Plaid Lin Lavé Artisanal',
-    variantTitle: 'Écru / 140x200',
-    sku: 'PLD-LIN-EC140',
-    sellingPrice: 79.0,
-    inventoryQuantity: 9,
-    imageUrl: null,
-  },
-  {
     shopifyProductId: 'gid://shopify/Product/8901004',
     shopifyVariantId: 'gid://shopify/ProductVariant/441006',
     productTitle: 'Bougie Parfumée Cèdre & Figue',
@@ -95,16 +225,6 @@ export const DEMO_CATALOG: CatalogVariant[] = [
     imageUrl: null,
   },
   {
-    shopifyProductId: 'gid://shopify/Product/8901005',
-    shopifyVariantId: 'gid://shopify/ProductVariant/441007',
-    productTitle: 'Carafe Verre Soufflé + 4 Verres',
-    variantTitle: 'Transparent / 1.2L',
-    sku: 'CRF-VRS-120',
-    sellingPrice: 64.0,
-    inventoryQuantity: 3,
-    imageUrl: null,
-  },
-  {
     shopifyProductId: 'gid://shopify/Product/8901006',
     shopifyVariantId: 'gid://shopify/ProductVariant/441008',
     productTitle: 'Miroir Organique Laiton Brossé',
@@ -112,26 +232,6 @@ export const DEMO_CATALOG: CatalogVariant[] = [
     sku: 'MIR-ORG-LT60',
     sellingPrice: 149.0,
     inventoryQuantity: 1,
-    imageUrl: null,
-  },
-  {
-    shopifyProductId: 'gid://shopify/Product/8901007',
-    shopifyVariantId: 'gid://shopify/ProductVariant/441009',
-    productTitle: 'Tapis Jute Tressée Main',
-    variantTitle: '160x230cm / Naturel',
-    sku: 'TPS-JUT-160',
-    sellingPrice: 189.0,
-    inventoryQuantity: 2,
-    imageUrl: null,
-  },
-  {
-    shopifyProductId: 'gid://shopify/Product/8901008',
-    shopifyVariantId: 'gid://shopify/ProductVariant/441010',
-    productTitle: 'Coussin Velours Côtelé',
-    variantTitle: 'Vert Sauge / 45x45',
-    sku: 'CSN-VEL-SG45',
-    sellingPrice: 36.0,
-    inventoryQuantity: 11,
     imageUrl: null,
   },
 ];
@@ -148,26 +248,6 @@ export const DEMO_CUSTOMER_ORDERS: CustomerOrderOption[] = [
     lineItemSkus: ['66037', 'PLD-LIN-TR140'],
   },
   {
-    shopifyOrderId: 'gid://shopify/Order/5501045',
-    orderName: '#1045',
-    customerName: 'Julien Mercier',
-    createdAt: '2026-12-04T14:22:00.000Z',
-    financialStatus: 'PAID',
-    fulfillmentStatus: 'UNFULFILLED',
-    totalPrice: 213.0,
-    lineItemSkus: ['MIR-ORG-LT60', 'CRF-VRS-120'],
-  },
-  {
-    shopifyOrderId: 'gid://shopify/Order/5501048',
-    orderName: '#1048',
-    customerName: 'Sophie Benali',
-    createdAt: '2026-12-06T09:05:00.000Z',
-    financialStatus: 'PAID',
-    fulfillmentStatus: 'PARTIALLY_FULFILLED',
-    totalPrice: 147.0,
-    lineItemSkus: ['VAS-CER-SB24', 'BGE-CDF-220', 'CSN-VEL-SG45'],
-  },
-  {
     shopifyOrderId: 'gid://shopify/Order/5501051',
     orderName: '#1051',
     customerName: 'Thomas Garnier',
@@ -175,64 +255,39 @@ export const DEMO_CUSTOMER_ORDERS: CustomerOrderOption[] = [
     financialStatus: 'PAID',
     fulfillmentStatus: 'UNFULFILLED',
     totalPrice: 278.9,
-    lineItemSkus: ['66037', 'TPS-JUT-160'],
-  },
-  {
-    shopifyOrderId: 'gid://shopify/Order/5501054',
-    orderName: '#1054',
-    customerName: 'Élodie Moreau',
-    createdAt: '2026-12-09T11:30:00.000Z',
-    financialStatus: 'PAID',
-    fulfillmentStatus: 'UNFULFILLED',
-    totalPrice: 115.0,
-    lineItemSkus: ['PLD-LIN-TR140', 'CSN-VEL-SG45'],
+    lineItemSkus: ['66037'],
   },
 ];
 
-async function getStoredShopifySession(shop: string): Promise<ShopifySession | null> {
-  const row = await prisma.session.findFirst({
-    where: { shop },
-    orderBy: { expires: 'desc' },
-  });
-  if (!row) return null;
-
-  return new ShopifySession({
-    id: row.id,
-    shop: row.shop,
-    state: row.state,
-    isOnline: row.isOnline,
-    scope: row.scope ?? undefined,
-    expires: row.expires ?? undefined,
-    accessToken: row.accessToken,
-  });
-}
-
+/**
+ * Recherche en temps réel dans le catalogue produits Shopify (par SKU, titre ou variante).
+ */
 export async function searchCatalogProducts(
   shop: string,
   query: string
 ): Promise<CatalogVariant[]> {
-  const q = query.trim().toLowerCase();
+  const q = query.trim();
 
   if (isDemoMode()) {
     if (!q) return DEMO_CATALOG;
+    const ql = q.toLowerCase();
     return DEMO_CATALOG.filter(
       (item) =>
-        item.productTitle.toLowerCase().includes(q) ||
-        item.sku.toLowerCase().includes(q) ||
-        (item.variantTitle ?? '').toLowerCase().includes(q)
+        item.productTitle.toLowerCase().includes(ql) ||
+        item.sku.toLowerCase().includes(ql) ||
+        (item.variantTitle ?? '').toLowerCase().includes(ql)
     );
   }
 
-  const shopify = getShopifyApi();
-  const session = await getStoredShopifySession(shop);
-  if (!shopify || !session) {
-    return DEMO_CATALOG;
-  }
+  // Recherche flexible Shopify : SKU partiel ou titre produit
+  const escaped = q.replace(/["'\\]/g, '').trim();
+  const shopifyQuery = escaped
+    ? `sku:*${escaped}* OR title:*${escaped}* OR ${escaped}`
+    : undefined;
 
-  const client = new shopify.clients.Graphql({ session });
   const graphqlQuery = `
     query SearchCatalogVariants($query: String) {
-      productVariants(first: 40, query: $query) {
+      productVariants(first: 50, query: $query) {
         edges {
           node {
             id
@@ -252,11 +307,9 @@ export async function searchCatalogProducts(
     }
   `;
 
-  const response = await client.request(graphqlQuery, {
-    variables: { query: query.trim() || undefined },
-  });
+  const data = await shopifyGraphql<any>(shop, graphqlQuery, { query: shopifyQuery });
+  const edges = data?.productVariants?.edges ?? [];
 
-  const edges = (response.data as any)?.productVariants?.edges ?? [];
   return edges.map(({ node }: any) => ({
     shopifyProductId: node.product.id,
     shopifyVariantId: node.id,
@@ -269,32 +322,30 @@ export async function searchCatalogProducts(
   }));
 }
 
+/**
+ * Recherche des commandes clients Shopify (avec fallback automatique si l'accès aux
+ * données client protégées `customer.displayName` n'est pas encore activé).
+ */
 export async function searchCustomerOrders(
   shop: string,
   query: string
 ): Promise<CustomerOrderOption[]> {
-  const q = query.trim().toLowerCase();
+  const q = query.trim();
 
   if (isDemoMode()) {
     if (!q) return DEMO_CUSTOMER_ORDERS;
+    const ql = q.toLowerCase();
     return DEMO_CUSTOMER_ORDERS.filter(
       (order) =>
-        order.orderName.toLowerCase().includes(q) ||
-        order.customerName.toLowerCase().includes(q) ||
-        order.lineItemSkus.some((sku) => sku.toLowerCase().includes(q))
+        order.orderName.toLowerCase().includes(ql) ||
+        order.customerName.toLowerCase().includes(ql) ||
+        order.lineItemSkus.some((sku) => sku.toLowerCase().includes(ql))
     );
   }
 
-  const shopify = getShopifyApi();
-  const session = await getStoredShopifySession(shop);
-  if (!shopify || !session) {
-    return DEMO_CUSTOMER_ORDERS;
-  }
-
-  const client = new shopify.clients.Graphql({ session });
-  const graphqlQuery = `
+  const queryWithCustomer = `
     query SearchCustomerOrders($query: String) {
-      orders(first: 30, sortKey: CREATED_AT, reverse: true, query: $query) {
+      orders(first: 40, sortKey: CREATED_AT, reverse: true, query: $query) {
         edges {
           node {
             id
@@ -304,7 +355,7 @@ export async function searchCustomerOrders(
             displayFulfillmentStatus
             totalPriceSet { shopMoney { amount } }
             customer { displayName }
-            lineItems(first: 20) {
+            lineItems(first: 25) {
               edges { node { sku } }
             }
           }
@@ -313,15 +364,44 @@ export async function searchCustomerOrders(
     }
   `;
 
-  const response = await client.request(graphqlQuery, {
-    variables: { query: query.trim() || undefined },
-  });
+  const queryWithoutCustomer = `
+    query SearchCustomerOrdersBasic($query: String) {
+      orders(first: 40, sortKey: CREATED_AT, reverse: true, query: $query) {
+        edges {
+          node {
+            id
+            name
+            createdAt
+            displayFinancialStatus
+            displayFulfillmentStatus
+            totalPriceSet { shopMoney { amount } }
+            lineItems(first: 25) {
+              edges { node { sku } }
+            }
+          }
+        }
+      }
+    }
+  `;
 
-  const edges = (response.data as any)?.orders?.edges ?? [];
+  let data: any;
+  try {
+    data = await shopifyGraphql<any>(shop, queryWithCustomer, { query: q || undefined });
+  } catch (err: any) {
+    // Si Shopify bloque le champ protégé `customer` (Protected Customer Data), on retente sans
+    const msg = String(err?.message || '').toLowerCase();
+    if (msg.includes('protected') || msg.includes('customer') || msg.includes('access')) {
+      data = await shopifyGraphql<any>(shop, queryWithoutCustomer, { query: q || undefined });
+    } else {
+      throw err;
+    }
+  }
+
+  const edges = data?.orders?.edges ?? [];
   return edges.map(({ node }: any) => ({
     shopifyOrderId: node.id,
     orderName: node.name,
-    customerName: node.customer?.displayName || 'Client invité',
+    customerName: node.customer?.displayName || 'Client',
     createdAt: node.createdAt,
     financialStatus: node.displayFinancialStatus || 'PENDING',
     fulfillmentStatus: node.displayFulfillmentStatus || 'UNFULFILLED',

@@ -26,6 +26,7 @@ import {
 } from './services/exportExcel.js';
 
 const app = express();
+app.set('trust proxy', 1);
 const PORT = Number(process.env.PORT || 3001);
 
 app.use(cors());
@@ -899,15 +900,7 @@ const clientDistPath = path.resolve(process.cwd(), 'dist/client');
 if (fs.existsSync(clientDistPath)) {
   app.use(express.static(clientDistPath, { index: false }));
 
-  app.get('*', async (req, res) => {
-    const shop = typeof req.query.shop === 'string' ? req.query.shop : '';
-    if (!isDemoMode() && shop) {
-      const session = await prisma.session.findFirst({ where: { shop } });
-      if (!session) {
-        res.redirect(`/api/auth?shop=${encodeURIComponent(shop)}`);
-        return;
-      }
-    }
+  app.get('*', (_req, res) => {
     res.sendFile(path.join(clientDistPath, 'index.html'));
   });
 }

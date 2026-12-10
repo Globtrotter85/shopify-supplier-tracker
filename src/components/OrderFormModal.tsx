@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { ArrowLeft, Plus, Sparkles, Trash2, Users } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { ArrowLeft, Plus, Search, Sparkles, Trash2, Users } from 'lucide-react';
 import type {
   CarrierCode,
   CatalogVariant,
@@ -11,6 +11,7 @@ import type {
 import { CARRIER_LIST, detectCarrierCode } from '../../shared/carriers.js';
 import { round2 } from '../../shared/economics.js';
 import { formatCurrency } from '../utils/format.js';
+import { api } from '../api/client.js';
 
 interface Props {
   editingOrder: SupplierOrderDTO | null;
@@ -65,10 +66,167 @@ function makeEmptyItem(): DraftItem {
 }
 
 /**
- * Éditeur 2 colonnes fidèle à l'UX Shopify Admin ("Bons de commande") :
- * - Colonne gauche : Fournisseur + Produits & Attributions clients
- * - Colonne droite : Expédition & Suivi + Facture + Résumé des coûts
+ * Composant de recherche en direct dans le catalogue Shopify (par SKU, titre ou variante).
  */
+const ShopifyCatalogPicker: React.FC<{
+  initialCatalog: CatalogVariant[];
+  currency: string;
+  selectedLabel: string;
+  onSelect: (variant: CatalogVariant) => void;
+}> = ({ initialCatalog, currency, selectedLabel, onSelect }) => {
+  const [query, setQuery] = useState('');
+  const [open, setOpen] = useState(false);
+  const [results, setResults] = useState<CatalogVariant[]>(initialCatalog);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!query.trim()) {
+      setResults(initialCatalog);
+      setSearchError(null);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      setSearching(true);
+      setSearchError(null);
+      try {
+        const res = await api.searchProducts(query.trim());
+        if (!cancelled) setResults(res.products);
+      } catch (err: any) {
+        if (!cancelled) setSearchError(err?.message || 'Erreur recherche Shopify');
+      } finally {
+        if (!cancelled) setSearching(false);
+      }
+    }, 250);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [query, initialCatalog]);
+
+  return (
+    <div style={{ position: 'relative' }}>
+      <div style={{ position: 'relative' }}>
+        <Search
+          size={14}
+          style={{
+            position: 'absolute',
+            left: 10,
+            top: '50%',
+            transform: 'translateY(-50%)',
+            color: 'var(--p-text-subdued)',
+            pointerEvents: 'none',
+          }}
+        />
+        <input
+          className="input"
+          style={{ paddingLeft: 32 }}
+          value={query}
+          onFocus={() => setOpen(true)}
+          onBlur={() => window.setTimeout(() => setOpen(false), 180)}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            setOpen(true);
+          }}
+          placeholder={
+            selectedLabel || 'Rechercher dans mon catalogue Shopify (SKU ex: 66037, nom...)'
+          }
+        />
+      </div>
+
+      {open && (
+        <div
+          style={{
+            position: 'absolute',
+            left: 0,
+            right: 0,
+            top: 'calc(100% + 4px)',
+            zIndex: 50,
+            background: '#ffffff',
+            border: '1px solid var(--p-border-strong)',
+            borderRadius: 10,
+            boxShadow: 'var(--p-shadow-popover)',
+            maxHeight: 240,
+            overflowY: 'auto',
+          }}
+        >
+          {searching ? (
+            <div style={{ padding: '10px 12px', fontSize: 12, color: 'var(--p-text-secondary)' }}>
+              Recherche dans Shopify...
+            </div>
+          ) : searchError ? (
+            <div
+              style={{
+                padding: '10px 12px',
+                fontSize: 12,
+                color: 'var(--p-badge-critical-text)',
+              }}
+            >
+              {searchError}
+            </div>
+          ) : results.length === 0 ? (
+            <div style={{ padding: '10px 12px', fontSize: 12, color: 'var(--p-text-secondary)' }}>
+              Aucun produit trouvé pour « {query} »
+            </div>
+          ) : (
+            results.map((v) => (
+              <button
+                key={v.shopifyVariantId}
+                type="button"
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  onSelect(v);
+                  setQuery('');
+                  setOpen(false);
+                }}
+                style={{
+                  width: '100%',
+                  textAlign: 'left',
+                  padding: '8px 12px',
+                  border: 'none',
+                  borderBottom: '1px solid var(--p-border-subdued)',
+                  background: '#ffffff',
+                  cursor: 'pointer',
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 10,
+                  fontFamily: 'inherit',
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div
+                    style={{
+                      fontWeight: 600,
+                      fontSize: 12.5,
+                      color: 'var(--p-text)',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {v.productTitle}
+                  </div>
+                  <div style={{ fontSize: 11.5, color: 'var(--p-text-secondary)' }}>
+                    <span className="mono">{v.sku}</span>
+                    {v.variantTitle ? ` · ${v.variantTitle}` : ''} · Stock : {v.inventoryQuantity}
+                  </div>
+                </div>
+                <span className="mono" style={{ fontWeight: 600, fontSize: 12, flexShrink: 0 }}>
+                  {formatCurrency(v.sellingPrice, currency)}
+                </span>
+              </button>
+            ))
+          )}
+        </div>
+      )}
+    </div>
+  );
+};
+
 export const OrderFormModal: React.FC<Props> = ({
   editingOrder,
   catalog,
@@ -147,7 +305,13 @@ export const OrderFormModal: React.FC<Props> = ({
       const allocSum = it.allocations.reduce((s, a) => s + (Number(a.quantity) || 0), 0);
       const remainingStock = it.quantity - allocSum;
       if (it.cancelled || it.quantity <= 0) {
-        return { shipPerUnit: 0, totalUnit: 0, marginPct: null as number | null, allocSum, remainingStock };
+        return {
+          shipPerUnit: 0,
+          totalUnit: 0,
+          marginPct: null as number | null,
+          allocSum,
+          remainingStock,
+        };
       }
       let shipTotal = 0;
       if (effShipping > 0) {
@@ -179,9 +343,7 @@ export const OrderFormModal: React.FC<Props> = ({
     setItems((prev) => prev.map((it) => (it.localId === localId ? { ...it, ...patch } : it)));
   };
 
-  const handleSelectCatalogVariant = (localId: string, variantId: string) => {
-    const variant = catalog.find((v) => v.shopifyVariantId === variantId);
-    if (!variant) return;
+  const handleSelectCatalogVariant = (localId: string, variant: CatalogVariant) => {
     updateItem(localId, {
       shopifyProductId: variant.shopifyProductId,
       shopifyVariantId: variant.shopifyVariantId,
@@ -343,7 +505,6 @@ export const OrderFormModal: React.FC<Props> = ({
         </div>
 
         <div className="p-editor-body">
-          {/* Colonne principale (2/3) */}
           <div className="p-editor-col">
             {error && (
               <div
@@ -369,7 +530,7 @@ export const OrderFormModal: React.FC<Props> = ({
                     required
                     value={supplierName}
                     onChange={(e) => setSupplierName(e.target.value)}
-                    placeholder="Atelier Nordique"
+                    placeholder="Nom du fournisseur"
                   />
                 </div>
                 <div className="field">
@@ -402,7 +563,6 @@ export const OrderFormModal: React.FC<Props> = ({
               </div>
             </div>
 
-            {/* Carte Produits Multiples */}
             <div className="p-section-card">
               <div className="p-section-heading">
                 <span>Produits ({items.length})</span>
@@ -428,35 +588,22 @@ export const OrderFormModal: React.FC<Props> = ({
                     <div
                       style={{
                         display: 'grid',
-                        gridTemplateColumns: '1.5fr 0.8fr auto',
+                        gridTemplateColumns: '1fr auto',
                         gap: 8,
                         alignItems: 'end',
                       }}
                     >
                       <div className="field">
-                        <label>Catalogue Shopify</label>
-                        <select
-                          className="select"
-                          value={item.shopifyVariantId || ''}
-                          onChange={(e) => handleSelectCatalogVariant(item.localId, e.target.value)}
-                        >
-                          <option value="">Sélectionner un produit...</option>
-                          {catalog.map((v) => (
-                            <option key={v.shopifyVariantId} value={v.shopifyVariantId}>
-                              [{v.sku}] {v.productTitle} ({formatCurrency(v.sellingPrice, currency)})
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div className="field">
-                        <label>Réf / SKU</label>
-                        <input
-                          className="input mono"
-                          required
-                          value={item.sku}
-                          onChange={(e) => updateItem(item.localId, { sku: e.target.value })}
-                          placeholder="66037"
+                        <label>Catalogue Shopify (recherche en direct par SKU ou nom)</label>
+                        <ShopifyCatalogPicker
+                          initialCatalog={catalog}
+                          currency={currency}
+                          selectedLabel={
+                            item.sku && item.productTitle
+                              ? `[${item.sku}] ${item.productTitle}`
+                              : ''
+                          }
+                          onSelect={(v) => handleSelectCatalogVariant(item.localId, v)}
                         />
                       </div>
 
@@ -473,9 +620,19 @@ export const OrderFormModal: React.FC<Props> = ({
                       </button>
                     </div>
 
-                    <div className="form-grid-3">
+                    <div className="form-grid-3" style={{ gridTemplateColumns: '0.85fr 1.3fr 0.6fr 0.75fr' }}>
                       <div className="field">
-                        <label>Nom</label>
+                        <label>Réf / SKU</label>
+                        <input
+                          className="input mono"
+                          required
+                          value={item.sku}
+                          onChange={(e) => updateItem(item.localId, { sku: e.target.value })}
+                          placeholder="66037"
+                        />
+                      </div>
+                      <div className="field">
+                        <label>Nom du produit</label>
                         <input
                           className="input"
                           required
@@ -486,7 +643,7 @@ export const OrderFormModal: React.FC<Props> = ({
                         />
                       </div>
                       <div className="field">
-                        <label>Quantité</label>
+                        <label>Qté</label>
                         <input
                           type="number"
                           min="1"
@@ -500,7 +657,7 @@ export const OrderFormModal: React.FC<Props> = ({
                         />
                       </div>
                       <div className="field">
-                        <label>PA unitaire ({currency})</label>
+                        <label>PA / u ({currency})</label>
                         <input
                           type="number"
                           step="0.01"
@@ -516,7 +673,6 @@ export const OrderFormModal: React.FC<Props> = ({
                       </div>
                     </div>
 
-                    {/* Attribution multi-clients */}
                     <div className="alloc-subpanel">
                       <div
                         style={{
@@ -560,7 +716,8 @@ export const OrderFormModal: React.FC<Props> = ({
                               className="customer-pill"
                               onClick={() => addAllocationRow(item.localId, mo)}
                             >
-                              <Sparkles size={11} />+ {mo.orderName} ({mo.customerName.split(' ')[0]})
+                              <Sparkles size={11} />+ {mo.orderName} (
+                              {mo.customerName.split(' ')[0]})
                             </button>
                           ))}
                         </div>
@@ -625,11 +782,14 @@ export const OrderFormModal: React.FC<Props> = ({
                       }}
                     >
                       <span>
-                        PR/u : <strong className="mono">{formatCurrency(calc.totalUnit, currency)}</strong>{' '}
+                        PR/u :{' '}
+                        <strong className="mono">{formatCurrency(calc.totalUnit, currency)}</strong>{' '}
                         (port {formatCurrency(calc.shipPerUnit, currency)})
                       </span>
                       {calc.marginPct != null && (
-                        <span className="margin-positive mono">Marge {calc.marginPct.toFixed(0)}%</span>
+                        <span className="margin-positive mono">
+                          Marge {calc.marginPct.toFixed(0)}%
+                        </span>
                       )}
                     </div>
                   </div>
@@ -638,7 +798,6 @@ export const OrderFormModal: React.FC<Props> = ({
             </div>
           </div>
 
-          {/* Colonne latérale Shopify (1/3) */}
           <div className="p-editor-col">
             <div className="p-section-card">
               <h3 className="p-section-heading">Expédition & suivi</h3>
@@ -707,7 +866,10 @@ export const OrderFormModal: React.FC<Props> = ({
                   onChange={(e) => setCarrierCode(e.target.value)}
                 >
                   <option value="">
-                    Auto{detectedCarrier ? ` (${CARRIER_LIST.find((c) => c.code === detectedCarrier)?.shortLabel})` : ''}
+                    Auto
+                    {detectedCarrier
+                      ? ` (${CARRIER_LIST.find((c) => c.code === detectedCarrier)?.shortLabel})`
+                      : ''}
                   </option>
                   {CARRIER_LIST.map((c) => (
                     <option key={c.code} value={c.code}>
